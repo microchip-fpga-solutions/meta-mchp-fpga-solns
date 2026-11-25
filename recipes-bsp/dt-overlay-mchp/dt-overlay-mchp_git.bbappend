@@ -14,10 +14,12 @@ DTPOLARFIRE_SRC_URI = " git://github.com/microchip-fpga-solutions/dt-overlay4pol
 DTPOLARFIRE_SRCREV = "6d8c8bac7464ed28898e8218e2cd42aa2d43e8ad"
 
 SRCREV_FORMAT = "dtpolarfire"
+SRCREV_dtpolarfire:mpfs-motor-control-kit  = "${DTPOLARFIRE_SRCREV}"
 SRCREV_dtpolarfire:mpfs-motor-control-kit-tsn = "${DTPOLARFIRE_SRCREV}"
 SRCREV_dtpolarfire:mpfs-motor-control-kit-bldc = "${DTPOLARFIRE_SRCREV}"
 SRCREV_dtpolarfire:mpfs-video-kit-all = "${DTPOLARFIRE_SRCREV}"
 
+SRC_URI:append:mpfs-motor-control-kit = "${DTPOLARFIRE_SRC_URI}"
 SRC_URI:append:mpfs-motor-control-kit-tsn = "${DTPOLARFIRE_SRC_URI}"
 SRC_URI:append:mpfs-motor-control-kit-bldc = "${DTPOLARFIRE_SRC_URI}"
 SRC_URI:append:mpfs-video-kit-all = "${DTPOLARFIRE_SRC_URI}"
