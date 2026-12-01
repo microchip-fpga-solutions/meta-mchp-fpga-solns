@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
 set -e
 
 # configure_tsn_demo.sh
@@ -11,12 +12,14 @@ set -e
 #
 # Talker flow:
 #   /opt/microchip/tsn/tsninit.sh mc
+#   UIO device fabric_traffic_gen is checked by name
 #   ./board_setup.sh talker
 #   ./tsn_talker_service.sh start 192.168.13.20
 #   phc2sys starts in background
 #
 # Listener flow:
 #   /opt/microchip/tsn/tsninit.sh mc
+#   UIO device fabric_traffic_gen is checked by name
 #   ./board_setup.sh listener
 #   ./tsn_listener_service.sh start
 #   phc2sys starts in background
@@ -24,21 +27,30 @@ set -e
 TSN_INIT="/opt/microchip/tsn/tsninit.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
 BOARD_SETUP="${SCRIPT_DIR}/board_setup.sh"
 TALKER_SERVICE="${SCRIPT_DIR}/tsn_talker_service.sh"
 LISTENER_SERVICE="${SCRIPT_DIR}/tsn_listener_service.sh"
-
-# If your file is actually misspelled as tsn_listenrer_service.sh,
-# use that automatically.
-if [ ! -f "$LISTENER_SERVICE" ] && [ -f "${SCRIPT_DIR}/tsn_listenrer_service.sh" ]; then
-    LISTENER_SERVICE="${SCRIPT_DIR}/tsn_listenrer_service.sh"
-fi
 
 DEFAULT_LISTENER_IP="192.168.13.20"
 
 PHC2SYS_LOG="/tmp/phc2sys.log"
 PHC2SYS_IFACE="eth1"
+
+PTP4L_READY_TIMEOUT=60
+PTP4L_READY_GOOD_SAMPLES=2
+PTP4L_READY_MAX_OFFSET=9999
+
+# ============================================================================
+# Fabric traffic-generator UIO device
+#
+# The kernel's generic UIO driver creates /dev/uioX from Device Tree.
+# libregaccess.so discovers it by linux,uio-name, not by its UIO number.
+# Kernel support: CONFIG_UIO=y, CONFIG_UIO_PDRV_GENIRQ=y and boot argument
+# uio_pdrv_genirq.of_id=generic-uio. No custom fabric module is loaded.
+#
+# ============================================================================
+FABRIC_UIO_NAME="fabric_traffic_gen"
+FABRIC_DEVICE=""
 
 check_root() {
     if [ "$(id -u)" -ne 0 ]; then
@@ -72,6 +84,42 @@ check_command() {
     fi
 }
 
+# ============================================================================
+# UIO discovery
+# ============================================================================
+
+find_fabric_uio() {
+    local name_file name uio_dir
+    FABRIC_DEVICE=""
+
+    for name_file in /sys/class/uio/uio[0-9]*/name; do
+        [ -r "$name_file" ] || continue
+        IFS= read -r name < "$name_file" || continue
+        [ "$name" = "$FABRIC_UIO_NAME" ] || continue
+
+        if [ -n "$FABRIC_DEVICE" ]; then
+            echo "Error: Multiple UIO devices named $FABRIC_UIO_NAME."
+            FABRIC_DEVICE=""
+            return 1
+        fi
+        uio_dir="${name_file%/name}"
+        FABRIC_DEVICE="/dev/${uio_dir##*/}"
+    done
+
+    [ -n "$FABRIC_DEVICE" ] && [ -c "$FABRIC_DEVICE" ]
+}
+
+check_fabric_uio() {
+    if ! find_fabric_uio; then
+        echo "Error: UIO device '$FABRIC_UIO_NAME' is not available."
+        echo "Check the DT overlay, generic UIO kernel support, and boot argument:"
+        echo "  uio_pdrv_genirq.of_id=generic-uio"
+        return 1
+    fi
+    echo "Fabric UIO device: $FABRIC_DEVICE (name: $FABRIC_UIO_NAME)"
+    echo "MMIO base address and size are configured through Device Tree."
+}
+
 wait_for_interface() {
     local iface="$1"
     local timeout="${2:-20}"
@@ -93,6 +141,100 @@ wait_for_interface() {
     echo "Continuing anyway..."
 }
 
+pmc_query() {
+    local query="$1"
+
+    pmc -u -b 0 -t 1 "$query" 2>/dev/null || \
+    pmc -u -b 0 "$query" 2>/dev/null || \
+    true
+}
+
+is_abs_offset_within_limit() {
+    local offset="$1"
+    local max_offset="$2"
+
+    awk -v off="$offset" -v max="$max_offset" '
+        BEGIN {
+            if (off !~ /^[-+]?[0-9]+([.][0-9]+)?$/) {
+                exit 1
+            }
+
+            if (off < 0) {
+                off = -off
+            }
+
+            if (off <= max) {
+                exit 0
+            }
+
+            exit 1
+        }
+    '
+}
+
+wait_for_ptp4l_ready()
+{
+    local timeout_s="$PTP4L_READY_TIMEOUT"
+    local good_samples="$PTP4L_READY_GOOD_SAMPLES"
+    local max_offset="$PTP4L_READY_MAX_OFFSET"
+
+    local start_time
+    local now
+    local elapsed
+    local port_data
+    local current_data
+    local port_state
+    local offset
+    local good_count=0
+
+    echo "Waiting for ptp4l to reach stable SLAVE state..."
+    echo "Required condition:"
+    echo "  portState = SLAVE"
+    echo "  abs(offsetFromMaster) <= $max_offset"
+    echo "Required good samples: $good_samples"
+
+    check_command pmc
+
+    start_time=$(date +%s)
+
+    while true; do
+        now=$(date +%s)
+        elapsed=$((now - start_time))
+
+        if [ "$elapsed" -ge "$timeout_s" ]; then
+            echo "Error: ptp4l did not become ready within ${timeout_s}s."
+            return 1
+        fi
+
+        port_data=$(pmc_query 'GET PORT_DATA_SET')
+        current_data=$(pmc_query 'GET CURRENT_DATA_SET')
+
+        port_state=$(echo "$port_data" | awk '$1 == "portState" {print $2; exit}')
+        offset=$(echo "$current_data" | awk '$1 == "offsetFromMaster" {print $2; exit}')
+
+        if [ "$port_state" = "SLAVE" ] && \
+           is_abs_offset_within_limit "$offset" "$max_offset"; then
+
+            good_count=$((good_count + 1))
+
+            echo "ptp4l ready sample $good_count/$good_samples:" \
+                "portState=$port_state offsetFromMaster=$offset"
+
+            if [ "$good_count" -ge "$good_samples" ]; then
+                echo "ptp4l is ready."
+                return 0
+            fi
+        else
+            good_count=0
+
+            echo "ptp4l not ready yet:" \
+                "portState=${port_state:-unknown} offsetFromMaster=${offset:-unknown}"
+        fi
+
+        sleep 1
+    done
+}
+
 run_tsn_init() {
     echo
     echo "=========================================="
@@ -100,7 +242,6 @@ run_tsn_init() {
     echo "=========================================="
 
     check_executable "$TSN_INIT"
-
     "$TSN_INIT" mc
 
     wait_for_interface "$PHC2SYS_IFACE" 20
@@ -153,6 +294,7 @@ start_phc2sys() {
     echo "=========================================="
 
     check_command phc2sys
+    check_command pmc
 
     if ! ip link show "$PHC2SYS_IFACE" >/dev/null 2>&1; then
         echo "Warning: Interface $PHC2SYS_IFACE not found."
@@ -162,10 +304,21 @@ start_phc2sys() {
     echo "Stopping any existing phc2sys instance..."
     pkill phc2sys 2>/dev/null || true
 
+    if ! wait_for_ptp4l_ready; then
+        echo "Warning: ptp4l is not ready."
+        echo "phc2sys will not be started."
+        exit 1
+    fi
+
     echo "Starting phc2sys on interface $PHC2SYS_IFACE..."
     echo "Log file: $PHC2SYS_LOG"
 
-    phc2sys -s "$PHC2SYS_IFACE" -c CLOCK_REALTIME -m --transportSpecific 1 -O 0 -w > "$PHC2SYS_LOG" 2>&1 &
+    phc2sys -s "$PHC2SYS_IFACE" \
+        -c CLOCK_REALTIME \
+        -m \
+        --transportSpecific 1 \
+        -O 0 \
+        -w > "$PHC2SYS_LOG" 2>&1 &
 
     sleep 1
 
@@ -203,6 +356,8 @@ stop_all() {
     echo "Stopping phc2sys..."
     pkill phc2sys 2>/dev/null || true
 
+    # Generic UIO remains available; other devices may also use it.
+
     echo "Stopped TSN demo services, VLAN configuration, and phc2sys."
 }
 
@@ -231,6 +386,17 @@ show_status() {
         echo "Listener service:"
         cd "$SCRIPT_DIR"
         "$LISTENER_SERVICE" status || true
+    fi
+
+    echo
+    echo "Fabric UIO device status:"
+
+    if find_fabric_uio; then
+        echo "UIO name: $FABRIC_UIO_NAME"
+        ls -l "$FABRIC_DEVICE"
+        echo "MMIO base address and size are configured through Device Tree."
+    else
+        echo "UIO device '$FABRIC_UIO_NAME' is not available."
     fi
 
     echo
@@ -275,6 +441,7 @@ case "$1" in
         LISTENER_IP="${2:-$DEFAULT_LISTENER_IP}"
 
         run_tsn_init
+        check_fabric_uio
         run_board_setup talker
         start_talker_service "$LISTENER_IP"
         start_phc2sys
@@ -291,6 +458,7 @@ case "$1" in
         check_root
 
         run_tsn_init
+        check_fabric_uio
         run_board_setup listener
         start_listener_service
         start_phc2sys

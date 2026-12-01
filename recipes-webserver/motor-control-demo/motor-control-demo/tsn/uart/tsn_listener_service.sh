@@ -1,10 +1,12 @@
 #!/bin/bash
-MOTOR_SERVER="/srv/www/tsn/uart/motor_server.py"
+# SPDX-License-Identifier: GPL-2.0-only
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MOTOR_SERVER="${SCRIPT_DIR}/motor_server.py"
 PID_FILE="/tmp/motor_server.pid"
 
 start() {
     stop_quiet
-    python3 $MOTOR_SERVER > /dev/null 2>&1 &
+    python3 "$MOTOR_SERVER" > /dev/null 2>&1 &
     echo $! > "$PID_FILE"
     echo "Motor server started (PID: $!)"
 }

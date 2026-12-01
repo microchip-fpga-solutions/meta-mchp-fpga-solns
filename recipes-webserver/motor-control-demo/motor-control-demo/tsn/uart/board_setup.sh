@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # board_setup.sh - Create/Delete VLAN interface + start services
 #
 # Usage:
@@ -12,6 +13,7 @@ IFACE="eth1"
 VLAN_ID=2
 PCP=2
 VLAN_IFACE="${IFACE}.${VLAN_ID}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 case "$1" in
     talker)
@@ -23,16 +25,20 @@ case "$1" in
         sleep 1
         ip addr add $IP_ADDR dev $VLAN_IFACE
         sleep 1
-        ifconfig $VLAN_IFACE mtu 1400
+        ip link set dev $VLAN_IFACE mtu 1400
         sleep 1
         echo "  Interface : $VLAN_IFACE"
         echo "  VLAN ID   : $VLAN_ID"
         echo "  PCP       : $PCP"
         echo "  IP        : $IP_ADDR"
+        # Start japll-pi (launches ptp4l as PTP slave)
+        cd /opt/microchip/japll-pi-controller/ && ./japll-pi > /dev/null 2>&1 &
+        echo "  japll-pi started (PID: $!)"
+        cd "$SCRIPT_DIR"
         # Start PTP reader and motor params listener
-        /srv/www/tsn/uart/ptp_reader.sh &
+        "${SCRIPT_DIR}/ptp_reader.sh" &
         echo "  ptp_reader.sh started (PID: $!)"
-        python3 /srv/www/tsn/uart/get_motor_params.py &
+        python3 "${SCRIPT_DIR}/get_motor_params.py" &
         echo "  get_motor_params.py started (PID: $!)"
         echo "Done."
         ;;
@@ -45,7 +51,7 @@ case "$1" in
         sleep 1
         ip addr add $IP_ADDR dev $VLAN_IFACE
         sleep 1
-        ifconfig $VLAN_IFACE mtu 1400
+        ip link set dev $VLAN_IFACE mtu 1400
         sleep 1
         echo "  Interface : $VLAN_IFACE"
         echo "  VLAN ID   : $VLAN_ID"

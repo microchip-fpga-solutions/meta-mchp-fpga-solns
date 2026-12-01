@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """
 uart_server.py - TSN UART Server
 Uses libregaccess.so for hardware register access (volatile 32-bit transactions).
+Fabric traffic registers use generic UIO, discovered by name fabric_traffic_gen.
 
 Usage:
     sudo python3 uart_server.py                                    (defaults)
     sudo python3 uart_server.py /dev/ttyS2 115200                  (custom UART)
     sudo python3 uart_server.py --motor-ip=192.168.13.20           (motor board IP)
+    sudo python3 uart_server.py --motor-port=5000                  (motor UDP port)
     sudo python3 uart_server.py -h                                 (help)
 
 Opcodes:
-    0x20  Enable/Disable TSN         payload: 01=enable, 00=disable
-    0x21  Start/Stop Traffic         payload: 01=start,  00=stop
-    0x22  Start/Stop Motor           payload: 01=start,  00=stop
-    0x23  Start/Stop Counter         payload: 01=start,  00=stop
-    0x24  Enable/Disable FRER        payload: 01=enable, 00=disable
-    0x25  PTP Read                   no payload
-    0x26  Reset                      payload: 01=reset
+    0x30  No Mode                   payload: 01=apply
+    0x31  Normal Traffic Mode       payload: 01=apply
+    0x32  Critical Traffic Mode     payload: 01=apply
+    0x33  Mixed Mode                payload: 01=apply
+    0x34  Mixed + TSN Mode          payload: 01=apply
+    0x35  Mixed + TSN + FRER Mode   payload: 01=apply
     0x60  Start/Stop Graph           payload: 01=start,  00=stop
 
 Frame format:
@@ -35,8 +37,12 @@ import time
 import select
 import subprocess
 import threading
+import termios
+import argparse
 import ctypes
 from collections import defaultdict
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ============================================================================
 # Configuration
@@ -46,29 +52,9 @@ UART_DEVICE = "/dev/ttyS1"
 UART_BAUD = 115200
 
 # ============================================================================
-# Register bases (must match the windows in regaccess.c)
+# cfg BASE directive: recognized names that switch to TRAFFIC window
 # ============================================================================
-def load_bases(path):
-    bases = {}
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith('#'):
-                key, val = line.split('=', 1)
-                bases[key.strip()] = int(val.strip(), 0)
-    return bases
-
-BASES_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bases.env")
-_BASES = load_bases(BASES_ENV)
-
-TSN_BASE     = _BASES['TSN_BASE']
-TRAFFIC_BASE = _BASES['TRAFFIC_BASE']
-
-# Symbolic name -> address (for cfg BASE directive)
-BASE_NAMES = {
-    'TSN':     TSN_BASE,
-    'TRAFFIC': TRAFFIC_BASE,
-}
+TRAFFIC_BASE_NAMES = {'TRAFFIC_BASE'}
 
 # ============================================================================
 # Stream Sources Configuration
@@ -117,52 +103,52 @@ STREAM_SOURCES = STREAM_SOURCES_COMMON + GRAPH_SOURCES_DEFAULT
 SCRIPTS = {
     0x30: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/mode0.cfg,
-        /srv/www/tsn/uart/stop_motor.sh {motor_ip}
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/mode0.cfg,
+        {script_dir}/stop_motor.sh --ip {motor_ip} --port {motor_port}
         """,
     },
     0x31: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/stop_motor.sh {motor_ip},
-        /srv/www/tsn/uart/mode1.cfg,
-        /srv/www/tsn/uart/start_traffic.cfg
+        {script_dir}/mode1.cfg,
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/stop_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/start_traffic.cfg
         """,
     },
     0x32: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/mode2.cfg,
-        /srv/www/tsn/uart/run_motor.sh {motor_ip}
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/mode2.cfg,
+        {script_dir}/run_motor.sh --ip {motor_ip} --port {motor_port}
         """,
     },
     0x33: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/run_motor.sh {motor_ip},
-        /srv/www/tsn/uart/mode3.cfg,
-        /srv/www/tsn/uart/start_traffic.cfg
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/run_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/mode3.cfg,
+        {script_dir}/start_traffic.cfg
         """,
     },
     0x34: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/stop_motor.sh {motor_ip},
-        /srv/www/tsn/uart/update_basetime.sh mode4,
-        /srv/www/tsn/uart/mode4.cfg,
-        /srv/www/tsn/uart/run_motor.sh {motor_ip},
-        /srv/www/tsn/uart/start_traffic.cfg
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/stop_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/update_basetime.sh mode4,
+        {script_dir}/mode4.cfg,
+        {script_dir}/run_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/start_traffic.cfg
         """,
     },
     0x35: {
         1: """
-        /srv/www/tsn/uart/stop_traffic.cfg,
-        /srv/www/tsn/uart/stop_motor.sh {motor_ip},
-        /srv/www/tsn/uart/update_basetime.sh mode5,
-        /srv/www/tsn/uart/mode5.cfg,
-        /srv/www/tsn/uart/run_motor.sh {motor_ip},
-        /srv/www/tsn/uart/start_traffic.cfg
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/stop_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/update_basetime.sh mode5,
+        {script_dir}/mode5.cfg,
+        {script_dir}/run_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/start_traffic.cfg
         """,
     },
 }
@@ -178,16 +164,9 @@ OP_GRAPH  = 0x60
 OP_STATUS = 0x61
 OP_PTP    = 0x62
 
-CONTROL_OPCODES = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35}
+CONTROL_OPCODES = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35}
 
 OPCODE_NAMES = {
-    0x20: "TSN",
-    0x21: "BE Traffic",
-    0x22: "Motor",
-    0x23: "Counter",
-    0x24: "FRER",
-    0x25: "PTP Read",
-    0x26: "Reset",
     0x30: "No Mode",
     0x31: "Normal Traffic Mode",
     0x32: "Critical Traffic Mode",
@@ -209,7 +188,8 @@ g_uart_lock = threading.Lock()
 g_regs      = None
 g_running   = True
 g_streaming = False
-g_motor_ip  = "192.168.13.1"
+g_motor_ip   = "192.168.13.20"
+g_motor_port = 5000
 g_graph_sources = GRAPH_SOURCES_DEFAULT
 
 # ============================================================================
@@ -217,8 +197,9 @@ g_graph_sources = GRAPH_SOURCES_DEFAULT
 # ============================================================================
 
 def print_banner():
+    active_sources = STREAM_SOURCES_COMMON + g_graph_sources
     groups = defaultdict(list)
-    for entry in STREAM_SOURCES:
+    for entry in active_sources:
         name, stype, source, interval_ms, opcode, auto = entry
         groups[(interval_ms, opcode, auto)].append(name)
     print()
@@ -228,6 +209,7 @@ def print_banner():
     print(f"  UART        : {UART_DEVICE} @ {UART_BAUD}")
     print(f"  Register I/O: libregaccess.so (volatile 32-bit)")
     print(f"  Motor IP    : {g_motor_ip}")
+    print(f"  Motor Port  : {g_motor_port}")
     print(f"  Responses   : 0x00=OK  0x01=ERR  0xFF=Unknown opcode")
     print(f"  Stream groups:")
     for (interval_ms, opcode, auto), names in sorted(groups.items()):
@@ -241,13 +223,12 @@ def print_help():
     print()
     print(f"  {'Opcode':<8} {'Command':<22} {'Payload':<18} {'Response'}")
     print(f"  {'------':<8} {'-------':<22} {'-------':<18} {'--------'}")
-    print(f"  0x20     TSN On/Off            01=on  00=off       [00] | [01]")
-    print(f"  0x21     Traffic Start/Stop    01=start 00=stop    [00] | [01]")
-    print(f"  0x22     Motor Start/Stop      01=start 00=stop    [00] | [01]")
-    print(f"  0x23     Counter Start/Stop    01=start 00=stop    [00] | [01]")
-    print(f"  0x24     FRER Enable/Disable   01=on  00=off       [00] | [01]")
-    print(f"  0x25     PTP Read              (none)              [00] | [01]")
-    print(f"  0x26     Reset                 01=reset            [00] | [01]")
+    print(f"  0x30     No Mode               01=apply            [00] | [01]")
+    print(f"  0x31     Normal Traffic         01=apply            [00] | [01]")
+    print(f"  0x32     Critical Traffic       01=apply            [00] | [01]")
+    print(f"  0x33     Mixed Mode             01=apply            [00] | [01]")
+    print(f"  0x34     Mixed + TSN            01=apply            [00] | [01]")
+    print(f"  0x35     Mixed + TSN + FRER     01=apply            [00] | [01]")
     print(f"  0x60     Graph Start/Stop      01=start 00=stop    [00] | [01]")
     print(f"  0x61     Motor Status          auto   [speed][dir]")
     print(f"  0x62     PTP Data              auto   [time][offset]")
@@ -255,7 +236,8 @@ def print_help():
     print("  Usage:")
     print("    sudo python3 uart_server.py                                (defaults)")
     print("    sudo python3 uart_server.py /dev/ttyS2 115200              (custom UART)")
-    print("    sudo python3 uart_server.py --motor-ip=192.168.13.1        (motor board IP)")
+    print("    sudo python3 uart_server.py --motor-ip=192.168.13.20       (motor board IP)")
+    print("    sudo python3 uart_server.py --motor-port=5000             (motor board UDP port)")
     print("    sudo python3 uart_server.py -h                             (this help)")
     print()
 
@@ -265,18 +247,13 @@ def print_help():
 
 class Registers:
     def __init__(self):
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        lib_path = os.path.join(script_dir, "libregaccess.so")
-        if not os.path.exists(lib_path):
-            raise RuntimeError(
-                f"libregaccess.so not found at: {lib_path}\n"
-                f"  Compile with:\n"
-                f"  gcc -shared -fPIC -O2 -o libregaccess.so regaccess.c"
-            )
         try:
-            self._lib = ctypes.CDLL(lib_path)
+            self._lib = ctypes.CDLL("libregaccess.so.1")
         except Exception as e:
-            raise RuntimeError(f"Failed to load libregaccess.so: {e}")
+            raise RuntimeError(
+                f"Failed to load libregaccess.so.1: {e}\n"
+                f"  Ensure libregaccess.so is installed in /usr/lib"
+            )
         self._lib.regaccess_init.restype = ctypes.c_int
         self._lib.regaccess_close.restype = None
         self._lib.regaccess_read.argtypes = [
@@ -289,28 +266,71 @@ class Registers:
         self._lib.regaccess_write.restype = ctypes.c_int
         if self._lib.regaccess_init() != 0:
             raise RuntimeError("regaccess_init() failed. Run as root (sudo).")
-        print(f"[REG] libregaccess.so loaded OK")
 
-    def read(self, addr):
+        self._lib.regaccess_traffic_init.restype = ctypes.c_int
+        if self._lib.regaccess_traffic_init() != 0:
+            self._lib.regaccess_close()
+            raise RuntimeError(
+                "regaccess_traffic_init() failed. "
+                "Check the UIO device named 'fabric_traffic_gen', "
+                "its map0, and device permissions."
+            )
+        self._lib.regaccess_traffic_device.argtypes = []
+        self._lib.regaccess_traffic_device.restype = ctypes.c_char_p
+        self._traffic_device = self._lib.regaccess_traffic_device().decode()
+        self._lib.regaccess_traffic_read.argtypes = [
+            ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32)
+        ]
+        self._lib.regaccess_traffic_read.restype = ctypes.c_int
+        self._lib.regaccess_traffic_write.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)
+        ]
+        self._lib.regaccess_traffic_write.restype = ctypes.c_int
+        print(f"[REG] libregaccess.so loaded OK")
+        print(f"[REG] Fabric UIO: {self._traffic_device} (fabric_traffic_gen)")
+
+    def read(self, offset):
         out = ctypes.c_uint32(0)
         rc = self._lib.regaccess_read(
-            ctypes.c_uint64(addr), ctypes.byref(out)
+            ctypes.c_uint64(offset), ctypes.byref(out)
         )
         if rc == 0:
             return True, out.value
         else:
-            print(f"  [REG] Read failed: 0x{addr:08X}")
+            print(f"  [REG] Read failed: offset 0x{offset:03X}")
             return False, 0
 
-    def write(self, addr, value):
+    def write(self, offset, value):
         out = ctypes.c_uint32(0)
         rc = self._lib.regaccess_write(
-            ctypes.c_uint64(addr), ctypes.c_uint32(value), ctypes.byref(out)
+            ctypes.c_uint64(offset), ctypes.c_uint32(value), ctypes.byref(out)
         )
         if rc == 0:
             return True, out.value
         else:
-            print(f"  [REG] Write failed: 0x{addr:08X} = 0x{value:08X}")
+            print(f"  [REG] Write failed: offset 0x{offset:03X} = 0x{value:08X}")
+            return False, 0
+
+    def traffic_read(self, offset):
+        out = ctypes.c_uint32(0)
+        rc = self._lib.regaccess_traffic_read(
+            ctypes.c_uint64(offset), ctypes.byref(out)
+        )
+        if rc == 0:
+            return True, out.value
+        else:
+            print(f"  [REG] Traffic read failed: offset 0x{offset:03X}")
+            return False, 0
+
+    def traffic_write(self, offset, value):
+        out = ctypes.c_uint32(0)
+        rc = self._lib.regaccess_traffic_write(
+            ctypes.c_uint64(offset), ctypes.c_uint32(value), ctypes.byref(out)
+        )
+        if rc == 0:
+            return True, out.value
+        else:
+            print(f"  [REG] Traffic write failed: offset 0x{offset:03X} = 0x{value:08X}")
             return False, 0
 
     def close(self):
@@ -321,7 +341,7 @@ class Registers:
 # ============================================================================
 
 def uart_open(device, baudrate):
-    import termios
+
     baud_map = {
         9600: termios.B9600,
         19200: termios.B19200,
@@ -368,7 +388,7 @@ def build_frame(opcode, payload=b''):
 
 
 def send_frame(opcode, payload=b''):
-    import termios
+
     frm = build_frame(opcode, payload)
     hex_str = " ".join(f"{b:02X}" for b in frm)
     print(f"  [TX] {hex_str}")
@@ -438,7 +458,7 @@ def execute_register_file(filepath):
 
     count  = 0
     errors = 0
-    base   = None            # set by a "BASE 0x...." directive
+    use_traffic = False      # default: TSN device (no BASE directive needed)
 
     try:
         with open(filepath, 'r') as f:
@@ -456,16 +476,13 @@ def execute_register_file(filepath):
                         print(f"  [CFG] WARN line {line_num}: BASE missing value")
                         errors += 1
                         continue
-                    try:
-                        token = parts[1]
-                        if token.upper() in BASE_NAMES:
-                            base = BASE_NAMES[token.upper()]
-                        else:
-                            base = int(token, 0)
-                        print(f"  [CFG] BASE = 0x{base:08X}")
-                    except ValueError:
-                        print(f"  [CFG] WARN line {line_num}: bad BASE {parts[1]!r}")
-                        errors += 1
+                    token = parts[1].upper()
+                    if token in TRAFFIC_BASE_NAMES:
+                        use_traffic = True
+                        print(f"  [CFG] BASE = TRAFFIC (UIO fabric_traffic_gen)")
+                    else:
+                        use_traffic = False
+                        print(f"  [CFG] BASE = TSN (via device node)")
                     continue
 
                 # ---- delay directive ----
@@ -482,12 +499,6 @@ def execute_register_file(filepath):
                           f"expected 'offset value', got: {line}")
                     continue
 
-                if base is None:
-                    print(f"  [CFG] WARN line {line_num}: "
-                          f"no BASE set before offsets")
-                    errors += 1
-                    continue
-
                 try:
                     offset = int(parts[0], 16)
                     val    = int(parts[1], 16)
@@ -496,13 +507,14 @@ def execute_register_file(filepath):
                     errors += 1
                     continue
 
-                addr = base + offset                 # full physical address
-                ok, rb = g_regs.write(addr, val)
+                if use_traffic:
+                    ok, rb = g_regs.traffic_write(offset, val)
+                else:
+                    ok, rb = g_regs.write(offset, val)
                 if ok:
                     count += 1
                 else:
-                    print(f"  [CFG] FAIL: 0x{addr:08X} "
-                          f"(off 0x{offset:03X}) = 0x{val:08X}")
+                    print(f"  [CFG] FAIL: offset 0x{offset:03X} = 0x{val:08X}")
                     errors += 1
 
     except Exception as e:
@@ -542,7 +554,7 @@ def execute_script_or_cfg(cmd_str):
 # ============================================================================
 def send_frame_quiet(opcode, payload=b''):
     """Send frame without console output."""
-    import termios
+
     frm = build_frame(opcode, payload)
     with g_uart_lock:
         try:
@@ -559,15 +571,14 @@ def read_source(entry):
     name, stype, source, interval_ms, opcode, auto = entry
     try:
         if stype == 'reg':
-            addr = TSN_BASE + source          # source is now an OFFSET
-            ok, val = g_regs.read(addr)
+            ok, val = g_regs.read(source)
             return name, val if ok else 0xFFFFFFFF, ok
         elif stype == 'file':
             with open(source, 'r') as f:
                 return name, int(f.read().strip()), True
         elif stype == 'func':
             return name, int(time.time()), True
-    except:
+    except (OSError, ValueError):
         return name, 0, False
 
 # ============================================================================
@@ -609,13 +620,10 @@ def handle_command(opcode, payload):
             print(f"  [ERR] Graph: unknown action 0x{action:02X}")
             send_frame(OP_GRAPH, RESP_ERR)
 
-    # 0x20-0x26: Control Commands
+    # 0x30-0x35: Mode Commands
     elif opcode in CONTROL_OPCODES:
         name = OPCODE_NAMES.get(opcode, f"Control 0x{opcode:02X}")
-        if opcode == 0x25:
-            action = None
-            action_str = "read"
-        elif payload:
+        if payload:
             action = payload[0]
             action_str = "ENABLE/START" if action == 1 else "DISABLE/STOP"
         else:
@@ -624,13 +632,12 @@ def handle_command(opcode, payload):
             return
         print(f"  [CMD] {name} -> {action_str}")
         # Switch graph sources based on mode
-        if opcode in range(0x30, 0x36):
-            global g_graph_sources
-            if opcode == 0x35:
-                g_graph_sources = GRAPH_SOURCES_FRER
-            else:
-                g_graph_sources = GRAPH_SOURCES_DEFAULT
-            print(f"  [MODE] Graph sources: {'FRER' if opcode == 0x35 else 'DEFAULT'}")
+        global g_graph_sources
+        if opcode == 0x35:
+            g_graph_sources = GRAPH_SOURCES_FRER
+        else:
+            g_graph_sources = GRAPH_SOURCES_DEFAULT
+        print(f"  [MODE] Graph sources: {'FRER' if opcode == 0x35 else 'DEFAULT'}")
 
         script_map = SCRIPTS.get(opcode, {})
         script_cmd = script_map.get(action) or script_map.get(None)
@@ -639,7 +646,7 @@ def handle_command(opcode, payload):
                   f"opcode=0x{opcode:02X} action={action}")
             send_frame(opcode, RESP_ERR)
             return
-        script_cmd = script_cmd.replace('{motor_ip}', g_motor_ip)
+        script_cmd = script_cmd.replace('{script_dir}', SCRIPT_DIR).replace('{motor_ip}', g_motor_ip).replace('{motor_port}', str(g_motor_port))
         parts = [p.strip() for p in script_cmd.split(',')]
         for part in parts:
             filepath = part.split()[0]
@@ -677,8 +684,10 @@ def stream_thread_func():
         print(f"[STREAM] 0x{opcode:02X} every {interval_ms}ms "
               f"({mode}): {names}")
 
-    # Track last-send time per group
+    # Track last-send time per group and last-log time per opcode
     timers = defaultdict(float)
+    log_timers = defaultdict(float)
+    LOG_INTERVAL_S = 1.0
     tick = 0.05  # 50ms loop resolution
 
     while g_running:
@@ -711,8 +720,10 @@ def stream_thread_func():
                 payload.extend(struct.pack('>I', val & 0xFFFFFFFF))
                 values.append((name, val, ok))
 
-            # Console output for graph (won't flood at 1s interval)
-            if opcode == OP_GRAPH:
+            # Console output: always for graph, throttled for others
+            should_log = (now - log_timers.get(opcode, 0)) >= LOG_INTERVAL_S
+            if opcode == OP_GRAPH or should_log:
+                log_timers[opcode] = now
                 ts = time.strftime("%H:%M:%S")
                 print(f"\n  [STREAM] {ts}  0x{opcode:02X}  "
                       f"({len(entries)} sources)")
@@ -736,23 +747,27 @@ def stream_thread_func():
 # ============================================================================
 
 def main():
-    global g_uart_fd, g_regs, g_running, g_motor_ip
+    global g_uart_fd, g_regs, g_running, g_motor_ip, g_motor_port
 
-    # Help
-    if "-h" in sys.argv or "--help" in sys.argv:
+    parser = argparse.ArgumentParser(
+        description="TSN UART Server",
+        add_help=False
+    )
+    parser.add_argument('uart_device', nargs='?', default=UART_DEVICE)
+    parser.add_argument('uart_baud', nargs='?', type=int, default=UART_BAUD)
+    parser.add_argument('--motor-ip', default=g_motor_ip)
+    parser.add_argument('--motor-port', type=int, default=g_motor_port)
+    parser.add_argument('-h', '--help', action='store_true')
+    args = parser.parse_args()
+
+    if args.help:
         print_help()
         return 0
 
-    # Parse --motor-ip=XXX
-    for arg in sys.argv[1:]:
-        if arg.startswith('--motor-ip='):
-            g_motor_ip = arg.split('=')[1]
-            sys.argv.remove(arg)
-            break
-
-    # Positional args
-    uart_dev = sys.argv[1] if len(sys.argv) > 1 else UART_DEVICE
-    uart_baud = int(sys.argv[2]) if len(sys.argv) > 2 else UART_BAUD
+    g_motor_ip = args.motor_ip
+    g_motor_port = args.motor_port
+    uart_dev = args.uart_device
+    uart_baud = args.uart_baud
 
     # Startup banner
     print_banner()
@@ -771,11 +786,10 @@ def main():
     reg_entries = [e for e in STREAM_SOURCES if e[1] == 'reg']
     for entry in reg_entries[:2]:
         name, stype, offset, interval_ms, opcode, auto = entry
-        addr = TSN_BASE + offset               # add base
-        ok, val = g_regs.read(addr)
+        ok, val = g_regs.read(offset)
         status = "OK " if ok else "ERR"
         print(f"  [{status}] {name:<16}  "
-              f"0x{addr:08X} = 0x{val:08X} ({val})")
+              f"offset 0x{offset:03X} = 0x{val:08X} ({val})")
     print()
 
     # Open UART
@@ -788,7 +802,7 @@ def main():
         return 1
 
     # Send banner over UART
-    import termios
+
     banner = b"\r\n[TSN UART Server Ready]\r\n"
     os.write(g_uart_fd, banner)
     termios.tcdrain(g_uart_fd)

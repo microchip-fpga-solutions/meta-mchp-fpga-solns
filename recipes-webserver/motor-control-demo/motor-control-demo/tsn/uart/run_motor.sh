@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 
 MOTOR_BOARD_IP="192.168.13.20"
 PORT=5000
@@ -69,7 +70,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [ -f "$PID_FILE" ]; then
-    kill "$(cat "$PID_FILE")" 2>/dev/null
+    OLD_PID=$(cat "$PID_FILE")
+    kill "$OLD_PID" 2>/dev/null
+    # Wait for old process to exit to avoid race with new subshell
+    tail --pid="$OLD_PID" -f /dev/null 2>/dev/null || sleep 0.5
     rm -f "$PID_FILE"
 fi
 

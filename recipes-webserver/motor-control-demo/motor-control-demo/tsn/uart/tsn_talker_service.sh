@@ -1,6 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # uart_service.sh - Start/Stop uart_server
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="/tmp/uart_server.pid"
 LOG_FILE="/tmp/uart_server.log"
 LOG_MAX_KB=512
@@ -24,7 +26,7 @@ case "$1" in
             rm -f "$PID_FILE"
         fi
         rm -f "$LOG_FILE"
-        nohup python3 -u ./uart_server.py \
+        nohup python3 -u "${SCRIPT_DIR}/uart_server.py" \
             --motor-ip="$MOTOR_IP" \
             > "$LOG_FILE" 2>&1 &
         echo $! > "$PID_FILE"

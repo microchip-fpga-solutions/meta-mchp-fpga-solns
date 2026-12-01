@@ -1,12 +1,14 @@
 #!/bin/sh
-# ptp_reader.sh - Extract PTP offset, no log file
+# SPDX-License-Identifier: GPL-2.0-only
+# ptp_reader.sh - Read PTP offset using pmc and update /tmp/current_offset
+
 PID_FILE="/tmp/ptp_reader.pid"
 OUT_FILE="/tmp/current_offset"
 
 case "$1" in
     stop)
         if [ -f "$PID_FILE" ]; then
-            kill $(cat "$PID_FILE") 2>/dev/null
+            kill "$(cat "$PID_FILE")" 2>/dev/null
             rm -f "$PID_FILE"
             echo "Stopped"
         fi
@@ -15,25 +17,33 @@ case "$1" in
 esac
 
 if [ -f "$PID_FILE" ]; then
-    kill $(cat "$PID_FILE") 2>/dev/null
+    kill "$(cat "$PID_FILE")" 2>/dev/null
 fi
 
 echo "0" > "$OUT_FILE"
 echo $$ > "$PID_FILE"
 
-LAST_UPDATE=0
+trap 'rm -f "$PID_FILE"; exit 0' INT TERM
+trap 'rm -f "$PID_FILE"' EXIT
 
-cd /opt/microchip/japll-pi-controller/ && ./japll-pi 2>&1 | while read -r line; do
-    NOW=$(date +%s)
-    [ "$NOW" = "$LAST_UPDATE" ] && continue
-    val=$(echo "$line" | awk '{
-        for (i=1; i<=NF; i++) {
-            if ($i == "offset") { print $(i+1); exit }
+while true; do
+    val=$(pmc -u -b 0 -t 1 'GET CURRENT_DATA_SET' 2>/dev/null | \
+        awk '$1 == "offsetFromMaster" {print $2; exit}')
+
+    # Accept integer or decimal values, positive or negative.
+    # Examples: -77, 18.0, -302.0, 134.0
+    echo "$val" | awk '
+        /^[-+]?[0-9]+([.][0-9]+)?$/ {
+            exit 0
         }
-    }')
-    case "$val" in
-        ''|*[!0-9-]*) continue ;;
-    esac
-    echo "$val" > "$OUT_FILE"
-    LAST_UPDATE=$NOW
+        {
+            exit 1
+        }
+    '
+
+    if [ $? -eq 0 ]; then
+        printf "%.0f\n" "$val" > "$OUT_FILE"
+    fi
+
+    sleep 1
 done
