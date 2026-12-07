@@ -29,6 +29,9 @@
 
 #define TSN_DEVICE_PATH       "/dev/mchpcoretsn40000000"
 #define TRAFFIC_UIO_NAME      "fabric_traffic_gen"
+#define UIO_NAME_GLOB         "/sys/class/uio/uio[0-9]*/name"
+#define TSN_LOG_PREFIX        "regaccess_tsn: "
+#define FABRIC_LOG_PREFIX     "regaccess_fabric: "
 #define MAP_SIZE              0x1000UL
 
 /* --- TSN window --- */
@@ -46,20 +49,20 @@ static char traffic_device_path[PATH_MAX];
  * Common helpers
  */
 
-static int validate_offset(const char *window, uint64_t offset)
+static int validate_offset(const char *prefix, const char *window, uint64_t offset)
 {
 	if (offset & 0x3ULL) {
 		fprintf(stderr,
-			"regaccess_tsn: %s offset 0x%llX is not 4-byte aligned\n",
-			window, (unsigned long long)offset);
+			"%s%s offset 0x%llX is not 4-byte aligned\n",
+			prefix, window, (unsigned long long)offset);
 		return -1;
 	}
 
 	if (offset > MAP_SIZE - sizeof(uint32_t)) {
 		fprintf(stderr,
-			"regaccess_tsn: %s offset 0x%llX out of range "
+			"%s%s offset 0x%llX out of range "
 			"(valid range: 0x000 to 0x%03lX)\n",
-			window, (unsigned long long)offset,
+			prefix, window, (unsigned long long)offset,
 			(unsigned long)(MAP_SIZE - sizeof(uint32_t)));
 		return -1;
 	}
@@ -83,7 +86,7 @@ int regaccess_init(void)
 
 	tsn_fd = open(TSN_DEVICE_PATH, O_RDWR | O_SYNC);
 	if (tsn_fd < 0) {
-		perror("regaccess_tsn: open " TSN_DEVICE_PATH);
+		perror(TSN_LOG_PREFIX "open " TSN_DEVICE_PATH);
 		return -1;
 	}
 
@@ -92,7 +95,7 @@ int regaccess_init(void)
 		       MAP_SHARED, tsn_fd, 0);
 
 	if (tsn_map == MAP_FAILED) {
-		perror("regaccess_tsn: mmap TSN");
+		perror(TSN_LOG_PREFIX "mmap TSN");
 		close(tsn_fd);
 		tsn_fd = -1;
 		tsn_map = NULL;
@@ -107,14 +110,14 @@ int regaccess_read(uint64_t offset, uint32_t *out)
 	volatile uint32_t *reg;
 
 	if (!out) {
-		fprintf(stderr, "regaccess_tsn: TSN output pointer is NULL\n");
+		fprintf(stderr, TSN_LOG_PREFIX "TSN output pointer is NULL\n");
 		return -1;
 	}
 
 	if (tsn_fd < 0 && regaccess_init() < 0)
 		return -1;
 
-	if (validate_offset("TSN", offset) < 0)
+	if (validate_offset(TSN_LOG_PREFIX, "TSN", offset) < 0)
 		return -1;
 
 	reg = (volatile uint32_t *)((uint8_t *)tsn_map + offset);
@@ -130,7 +133,7 @@ int regaccess_write(uint64_t offset, uint32_t value, uint32_t *out)
 	if (tsn_fd < 0 && regaccess_init() < 0)
 		return -1;
 
-	if (validate_offset("TSN", offset) < 0)
+	if (validate_offset(TSN_LOG_PREFIX, "TSN", offset) < 0)
 		return -1;
 
 	reg = (volatile uint32_t *)((uint8_t *)tsn_map + offset);
@@ -166,19 +169,21 @@ static int read_uio_map_value(const char *sysfs_path, const char *attribute,
 
 	fp = fopen(path, "r");
 	if (!fp) {
-		perror(path);
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: %s\n", path, strerror(errno));
 		return -1;
 	}
 	ret = fscanf(fp, "%63s %c", text, &extra);
 	fclose(fp);
 	if (ret != 1 || text[0] == '-' || text[0] == '+') {
-		fprintf(stderr, "regaccess_tsn: invalid UIO attribute %s\n", path);
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: invalid UIO attribute %s\n",
+			TRAFFIC_UIO_NAME, path);
 		return -1;
 	}
 	errno = 0;
 	*value = strtoull(text, &end, 0);
 	if (errno || end == text || *end) {
-		fprintf(stderr, "regaccess_tsn: invalid UIO attribute %s\n", path);
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: invalid UIO attribute %s\n",
+			TRAFFIC_UIO_NAME, path);
 		return -1;
 	}
 	return 0;
@@ -196,10 +201,11 @@ int regaccess_traffic_init(void)
 		return 0;
 
 	traffic_device_path[0] = '\0';
-	ret = glob("/sys/class/uio/uio[0-9]*/name", 0, NULL, &names);
+	ret = glob(UIO_NAME_GLOB, 0, NULL, &names);
 	if (ret != 0) {
 		globfree(&names);
-		fprintf(stderr, "regaccess_tsn: cannot discover UIO devices (%d)\n", ret);
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: cannot discover UIO devices (%d)\n",
+			TRAFFIC_UIO_NAME, ret);
 		return -1;
 	}
 
@@ -219,7 +225,7 @@ int regaccess_traffic_init(void)
 		if (strcmp(name, TRAFFIC_UIO_NAME) != 0)
 			continue;
 		if (sysfs_path[0]) {
-			fprintf(stderr, "regaccess_tsn: duplicate UIO name %s\n",
+			fprintf(stderr, FABRIC_LOG_PREFIX "duplicate UIO name %s\n",
 				TRAFFIC_UIO_NAME);
 			globfree(&names);
 			return -1;
@@ -234,7 +240,7 @@ int regaccess_traffic_init(void)
 	}
 	globfree(&names);
 	if (!sysfs_path[0]) {
-		fprintf(stderr, "regaccess_tsn: UIO device %s not found\n",
+		fprintf(stderr, FABRIC_LOG_PREFIX "UIO device %s not found\n",
 			TRAFFIC_UIO_NAME);
 		return -1;
 	}
@@ -244,7 +250,8 @@ int regaccess_traffic_init(void)
 		return -1;
 	if (map_size < MAP_SIZE || map_offset > map_size - MAP_SIZE ||
 	    map_offset > SIZE_MAX - MAP_SIZE || (map_offset & 3ULL)) {
-		fprintf(stderr, "regaccess_tsn: invalid UIO map0 size/offset\n");
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: invalid UIO map0 size/offset\n",
+			TRAFFIC_UIO_NAME);
 		return -1;
 	}
 	traffic_map_offset = (size_t)map_offset;
@@ -258,7 +265,8 @@ int regaccess_traffic_init(void)
 
 	traffic_fd = open(traffic_device_path, O_RDWR | O_SYNC | O_CLOEXEC);
 	if (traffic_fd < 0) {
-		perror(traffic_device_path);
+		fprintf(stderr, FABRIC_LOG_PREFIX "open %s: %s\n",
+			traffic_device_path, strerror(errno));
 		traffic_device_path[0] = '\0';
 		return -1;
 	}
@@ -269,7 +277,7 @@ int regaccess_traffic_init(void)
 			   MAP_SHARED, traffic_fd, 0);
 
 	if (traffic_map == MAP_FAILED) {
-		perror("regaccess_tsn: mmap TRAFFIC");
+		perror(FABRIC_LOG_PREFIX "mmap " TRAFFIC_UIO_NAME);
 		close(traffic_fd);
 		traffic_fd = -1;
 		traffic_map = NULL;
@@ -285,14 +293,15 @@ int regaccess_traffic_read(uint64_t offset, uint32_t *out)
 	volatile uint32_t *reg;
 
 	if (!out) {
-		fprintf(stderr, "regaccess_tsn: traffic output pointer is NULL\n");
+		fprintf(stderr, FABRIC_LOG_PREFIX "%s: traffic output pointer is NULL\n",
+			TRAFFIC_UIO_NAME);
 		return -1;
 	}
 
 	if (traffic_fd < 0 && regaccess_traffic_init() < 0)
 		return -1;
 
-	if (validate_offset("traffic", offset) < 0)
+	if (validate_offset(FABRIC_LOG_PREFIX, TRAFFIC_UIO_NAME, offset) < 0)
 		return -1;
 
 	reg = (volatile uint32_t *)((uint8_t *)traffic_map +
@@ -309,7 +318,7 @@ int regaccess_traffic_write(uint64_t offset, uint32_t value, uint32_t *out)
 	if (traffic_fd < 0 && regaccess_traffic_init() < 0)
 		return -1;
 
-	if (validate_offset("traffic", offset) < 0)
+	if (validate_offset(FABRIC_LOG_PREFIX, TRAFFIC_UIO_NAME, offset) < 0)
 		return -1;
 
 	reg = (volatile uint32_t *)((uint8_t *)traffic_map +

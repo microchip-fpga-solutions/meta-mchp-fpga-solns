@@ -10,6 +10,8 @@ Usage:
     sudo python3 uart_server.py /dev/ttyS2 115200                  (custom UART)
     sudo python3 uart_server.py --motor-ip=192.168.13.20           (motor board IP)
     sudo python3 uart_server.py --motor-port=5000                  (motor UDP port)
+    sudo python3 uart_server.py --uart-device /dev/ttyS2 --uart-baud 115200
+    sudo python3 uart_server.py --bridge-ip 192.168.13.30 --source-ip 192.168.13.10
     sudo python3 uart_server.py -h                                 (help)
 
 Opcodes:
@@ -19,7 +21,10 @@ Opcodes:
     0x33  Mixed Mode                payload: 01=apply
     0x34  Mixed + TSN Mode          payload: 01=apply
     0x35  Mixed + TSN + FRER Mode   payload: 01=apply
+    0x36  Ring Topology + TSN + FRER payload: 01=apply
     0x60  Start/Stop Graph           payload: 01=start,  00=stop
+          Graph output: 8 big-endian u32s (6 local, bridge 0x790, bridge 0x798).
+          Bridge fields are zero outside ring mode or when unavailable.
 
 Frame format:
     [0xA5] [0x5A] [LEN] [OPCODE] [PAYLOAD...]
@@ -40,6 +45,9 @@ import threading
 import termios
 import argparse
 import ctypes
+import socket
+import signal
+from contextlib import nullcontext
 from collections import defaultdict
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +58,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 UART_DEVICE = "/dev/ttyS1"
 UART_BAUD = 115200
+BRIDGE_IP = "192.168.13.30"
+TALKER_IP = "192.168.13.10"
+BRIDGE_PORT = 5366
+BRIDGE_TIMEOUT = 0.5
+BRIDGE_POLL_INTERVAL = 1.0
+BRIDGE_MAX_AGE = 2.0
+SUPPORTED_BAUD = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
 
 # ============================================================================
 # cfg BASE directive: recognized names that switch to TRAFFIC window
@@ -72,10 +87,10 @@ TRAFFIC_BASE_NAMES = {'TRAFFIC_BASE'}
 # ============================================================================
 
 STREAM_SOURCES_COMMON = [
-    # --- 0x62: PTP data, 200ms, auto-start ---
+    # --- 0x62: Motor data, 200ms, auto-start ---
     ('MOTOR_SPEED', 'file', '/tmp/motor.speed',      200,  0x62, True),
     ('MOTOR_DIR',   'file', '/tmp/motor.direction',  200,  0x62, True),
-    # --- 0x61: Motor status, 1000ms, auto-start ---
+    # --- 0x61: Time and PTP offset, 1000ms, auto-start ---
     ('TIME_OF_DAY', 'func', None,                    1000, 0x61, True),
     ('PTP_OFFSET',  'file', '/tmp/current_offset',   1000, 0x61, True),
 ]
@@ -151,6 +166,15 @@ SCRIPTS = {
         {script_dir}/start_traffic.cfg
         """,
     },
+    0x36: {
+        1: """
+        {script_dir}/stop_traffic.cfg,
+        {script_dir}/stop_motor.sh --ip {motor_ip} --port {motor_port},
+        {script_dir}/update_basetime.sh mode6,
+        {script_dir}/mode6.cfg,
+        {script_dir}/run_motor.sh --ip {motor_ip} --port {motor_port}
+        """,
+    },
 }
 
 # ============================================================================
@@ -164,7 +188,7 @@ OP_GRAPH  = 0x60
 OP_STATUS = 0x61
 OP_PTP    = 0x62
 
-CONTROL_OPCODES = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35}
+CONTROL_OPCODES = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36}
 
 OPCODE_NAMES = {
     0x30: "No Mode",
@@ -173,6 +197,7 @@ OPCODE_NAMES = {
     0x33: "Mixed Mode",
     0x34: "Mixed + TSN Mode",
     0x35: "Mixed + TSN + FRER Mode",
+    0x36: "Ring Topology + TSN + FRER",
 }
 
 RESP_OK      = b'\x00'
@@ -191,6 +216,13 @@ g_streaming = False
 g_motor_ip   = "192.168.13.20"
 g_motor_port = 5000
 g_graph_sources = GRAPH_SOURCES_DEFAULT
+g_ring_enabled = False
+g_ring_lock = threading.Lock()
+g_ring_generation = 0
+g_bridge_values = (0, 0)
+g_bridge_ok = False
+g_bridge_sample_time = 0.0
+g_bridge_stop = threading.Event()
 
 # ============================================================================
 # Banner and Help
@@ -210,9 +242,12 @@ def print_banner():
     print(f"  Register I/O: libregaccess.so (volatile 32-bit)")
     print(f"  Motor IP    : {g_motor_ip}")
     print(f"  Motor Port  : {g_motor_port}")
+    print(f"  Bridge      : {BRIDGE_IP}:{BRIDGE_PORT} (ring graph only)")
     print(f"  Responses   : 0x00=OK  0x01=ERR  0xFF=Unknown opcode")
     print(f"  Stream groups:")
     for (interval_ms, opcode, auto), names in sorted(groups.items()):
+        if opcode == OP_GRAPH:
+            names = names + ['BRIDGE_0x790', 'BRIDGE_0x798']
         mode = "auto" if auto else "on-command"
         print(f"    0x{opcode:02X} every {interval_ms}ms ({mode}): {names}")
     print("=" * 62)
@@ -229,9 +264,11 @@ def print_help():
     print(f"  0x33     Mixed Mode             01=apply            [00] | [01]")
     print(f"  0x34     Mixed + TSN            01=apply            [00] | [01]")
     print(f"  0x35     Mixed + TSN + FRER     01=apply            [00] | [01]")
+    print(f"  0x36     Ring + TSN + FRER      01=apply            [00] | [01]")
     print(f"  0x60     Graph Start/Stop      01=start 00=stop    [00] | [01]")
-    print(f"  0x61     Motor Status          auto   [speed][dir]")
-    print(f"  0x62     PTP Data              auto   [time][offset]")
+    print("           Graph data: 8 u32s, final 2 zero unless ring reads succeed")
+    print(f"  0x61     Time + PTP Offset     auto   [time][offset]")
+    print(f"  0x62     Motor Data            auto   [speed][dir]")
     print()
     print("  Usage:")
     print("    sudo python3 uart_server.py                                (defaults)")
@@ -450,7 +487,7 @@ def run_script(cmd_str):
 # ============================================================================
 # CFG file executor (for .cfg files) - offset-based with BASE directive
 # ============================================================================
-def execute_register_file(filepath):
+def execute_register_file(filepath, fail_fast=False, allow_shutdown=False):
     print(f"  [CFG] Loading: {filepath}")
     if not os.path.exists(filepath):
         print(f"  [ERR] File not found: {filepath}")
@@ -463,6 +500,8 @@ def execute_register_file(filepath):
     try:
         with open(filepath, 'r') as f:
             for line_num, line in enumerate(f, 1):
+                if not g_running and not allow_shutdown:
+                    return False, "Shutdown requested"
                 # strip inline comments + whitespace
                 line = line.split('#', 1)[0].strip()
                 if not line:
@@ -475,6 +514,8 @@ def execute_register_file(filepath):
                     if len(parts) < 2:
                         print(f"  [CFG] WARN line {line_num}: BASE missing value")
                         errors += 1
+                        if fail_fast:
+                            return False, f"Invalid BASE directive at line {line_num}"
                         continue
                     token = parts[1].upper()
                     if token in TRAFFIC_BASE_NAMES:
@@ -497,6 +538,8 @@ def execute_register_file(filepath):
                 if len(parts) < 2:
                     print(f"  [CFG] WARN line {line_num}: "
                           f"expected 'offset value', got: {line}")
+                    if fail_fast:
+                        return False, f"Invalid register directive at line {line_num}"
                     continue
 
                 try:
@@ -505,6 +548,8 @@ def execute_register_file(filepath):
                 except ValueError as e:
                     print(f"  [CFG] WARN line {line_num}: parse error: {e}")
                     errors += 1
+                    if fail_fast:
+                        return False, str(e)
                     continue
 
                 if use_traffic:
@@ -516,6 +561,8 @@ def execute_register_file(filepath):
                 else:
                     print(f"  [CFG] FAIL: offset 0x{offset:03X} = 0x{val:08X}")
                     errors += 1
+                    if fail_fast:
+                        return False, f"Write failed at offset 0x{offset:03X}"
 
     except Exception as e:
         print(f"  [CFG] ERROR reading file: {e}")
@@ -534,18 +581,27 @@ def execute_register_file(filepath):
 # Unified dispatch: .cfg or .sh
 # ============================================================================
 
-def execute_script_or_cfg(cmd_str):
+def execute_script_or_cfg(cmd_str, fail_fast=False):
     all_ok = True
     last_msg = ""
     parts = [p.strip() for p in cmd_str.split(',')]
     for part in parts:
+        if not g_running:
+            return False, "Shutdown requested"
         filepath = part.split()[0]
         if filepath.endswith('.cfg'):
-            ok, msg = execute_register_file(filepath)
+            if fail_fast:
+                ok, msg = execute_register_file(filepath, fail_fast=True)
+            else:
+                ok, msg = execute_register_file(filepath)
         else:
             ok, msg = run_script(part)
+        if not g_running:
+            return False, "Shutdown requested"
         if not ok:
             all_ok = False
+            if fail_fast:
+                return False, msg
         last_msg = msg
     return all_ok, last_msg
 
@@ -586,7 +642,11 @@ def read_source(entry):
 # ============================================================================
 
 def handle_command(opcode, payload):
-    global g_streaming
+    global g_streaming, g_graph_sources
+    global g_ring_enabled, g_ring_generation
+    global g_bridge_values, g_bridge_ok, g_bridge_sample_time
+    if not g_running:
+        return
     raw = bytes([SYNC_1, SYNC_2, 1 + len(payload), opcode]) + payload
     hex_str = " ".join(f"{b:02X}" for b in raw)
     print(f"\n{'=' * 62}")
@@ -603,26 +663,36 @@ def handle_command(opcode, payload):
             return
         action = payload[0]
         if action == 0x01:
-            g_streaming = True
             graph_entries = [
                 e for e in STREAM_SOURCES if e[4] == OP_GRAPH
             ]
             interval = graph_entries[0][3] if graph_entries else 1000
             print(f"  [CMD] START GRAPH  "
-                  f"({len(graph_entries)} sources, "
+                  f"({len(graph_entries) + 2} sources, "
                   f"{interval}ms interval)")
-            send_frame(OP_GRAPH, RESP_OK)
+            with g_ring_lock:
+                if not g_streaming:
+                    g_ring_generation += 1
+                g_streaming = True
+                send_frame(OP_GRAPH, RESP_OK)
         elif action == 0x00:
-            g_streaming = False
             print(f"  [CMD] STOP GRAPH")
-            send_frame(OP_GRAPH, RESP_OK)
+            with g_ring_lock:
+                g_streaming = False
+                g_ring_generation += 1
+                g_bridge_values, g_bridge_ok, g_bridge_sample_time = (0, 0), False, 0.0
+                send_frame(OP_GRAPH, RESP_OK)
         else:
             print(f"  [ERR] Graph: unknown action 0x{action:02X}")
             send_frame(OP_GRAPH, RESP_ERR)
 
-    # 0x30-0x35: Mode Commands
+    # 0x30-0x36: Mode Commands
     elif opcode in CONTROL_OPCODES:
         name = OPCODE_NAMES.get(opcode, f"Control 0x{opcode:02X}")
+        if opcode == 0x36 and payload != b'\x01':
+            print("  [ERR] Ring mode requires exactly 01=apply")
+            send_frame(opcode, RESP_ERR)
+            return
         if payload:
             action = payload[0]
             action_str = "ENABLE/START" if action == 1 else "DISABLE/STOP"
@@ -631,14 +701,6 @@ def handle_command(opcode, payload):
             send_frame(opcode, RESP_ERR)
             return
         print(f"  [CMD] {name} -> {action_str}")
-        # Switch graph sources based on mode
-        global g_graph_sources
-        if opcode == 0x35:
-            g_graph_sources = GRAPH_SOURCES_FRER
-        else:
-            g_graph_sources = GRAPH_SOURCES_DEFAULT
-        print(f"  [MODE] Graph sources: {'FRER' if opcode == 0x35 else 'DEFAULT'}")
-
         script_map = SCRIPTS.get(opcode, {})
         script_cmd = script_map.get(action) or script_map.get(None)
         if not script_cmd:
@@ -654,9 +716,30 @@ def handle_command(opcode, payload):
                 print(f"  [ERR] File not found: {filepath}")
                 send_frame(opcode, RESP_ERR)
                 return
-        ok, _ = execute_script_or_cfg(script_cmd)
-        print(f"  [{'OK' if ok else 'ERR'}] {name}")
-        send_frame(opcode, RESP_OK if ok else RESP_ERR)
+        # Invalidate network reads and graph snapshots before changing modes.
+        with g_ring_lock:
+            g_ring_enabled = False
+            g_ring_generation += 1
+            g_bridge_values, g_bridge_ok, g_bridge_sample_time = (0, 0), False, 0.0
+            if opcode != 0x36:
+                g_graph_sources = GRAPH_SOURCES_FRER if opcode == 0x35 else GRAPH_SOURCES_DEFAULT
+        if opcode == 0x36:
+            ok, _ = execute_script_or_cfg(script_cmd, fail_fast=True)
+        else:
+            ok, _ = execute_script_or_cfg(script_cmd)
+        if (opcode == 0x36 and not ok) or not g_running:
+            # Cleanup is allowed after shutdown; no transition may advance to a start step.
+            ok = False
+            execute_register_file(os.path.join(SCRIPT_DIR, 'stop_traffic.cfg'), allow_shutdown=True)
+            run_script(f"{SCRIPT_DIR}/stop_motor.sh --ip {g_motor_ip} --port {g_motor_port}")
+        with g_ring_lock:
+            g_ring_generation += 1
+            if ok and opcode == 0x36:
+                g_graph_sources = GRAPH_SOURCES_FRER
+                g_ring_enabled = True
+            print(f"  [MODE] Graph sources: {'FRER' if g_graph_sources is GRAPH_SOURCES_FRER else 'DEFAULT'}")
+            print(f"  [{'OK' if ok else 'ERR'}] {name}")
+            send_frame(opcode, RESP_OK if ok else RESP_ERR)
 
     # Unknown opcode
     else:
@@ -667,7 +750,65 @@ def handle_command(opcode, payload):
 # Unified streaming thread
 # ============================================================================
 
-def stream_thread_func():
+def read_bridge_registers():
+    deadline = time.monotonic() + BRIDGE_TIMEOUT
+    with socket.create_connection((BRIDGE_IP, BRIDGE_PORT), timeout=BRIDGE_TIMEOUT,
+                                  source_address=(TALKER_IP, 0)) as sock:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Bridge connection deadline exceeded")
+        sock.settimeout(remaining)
+        sock.sendall(b'\x36')
+        sock.shutdown(socket.SHUT_WR)
+        data = bytearray()
+        while len(data) < 9:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Bridge reply deadline exceeded")
+            sock.settimeout(remaining)
+            chunk = sock.recv(9 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+    if len(data) != 8:
+        raise OSError(f"Invalid bridge reply: {len(data)} bytes")
+    return struct.unpack('>II', data)
+
+
+def bridge_thread_func(ready=None):
+    """Only this worker waits for networking; UART and telemetry use its cache."""
+    global g_bridge_values, g_bridge_ok, g_bridge_sample_time
+    last_warning = float('-inf')
+    was_available = False
+    if ready is not None:
+        ready.set()
+    while g_running and not g_bridge_stop.is_set():
+        with g_ring_lock:
+            active = g_ring_enabled and g_streaming
+            generation = g_ring_generation
+        if not active:
+            g_bridge_stop.wait(0.1)
+            continue
+        started = time.monotonic()
+        try:
+            values = read_bridge_registers()
+            ok = True
+            if not was_available:
+                print("  [RING] Bridge counters available")
+        except OSError as exc:
+            values, ok = (0, 0), False
+            if time.monotonic() - last_warning >= 10:
+                print(f"  [RING] Bridge unavailable; sending zero counters: {exc}")
+                last_warning = time.monotonic()
+        was_available = ok
+        with g_ring_lock:
+            if g_running and g_ring_enabled and g_streaming and generation == g_ring_generation:
+                g_bridge_values, g_bridge_ok = values, ok
+                g_bridge_sample_time = time.monotonic()
+        g_bridge_stop.wait(max(0.0, BRIDGE_POLL_INTERVAL - (time.monotonic() - started)))
+
+
+def stream_thread_func(ready=None):
     """Single thread handles all stream groups based on STREAM_SOURCES."""
     global g_running
 
@@ -680,21 +821,28 @@ def stream_thread_func():
     # Print groups
     for (interval_ms, opcode, auto), entries in sorted(groups.items()):
         names = [e[0] for e in entries]
+        if opcode == OP_GRAPH:
+            names += ['BRIDGE_0x790', 'BRIDGE_0x798']
         mode = "auto" if auto else "on-command"
         print(f"[STREAM] 0x{opcode:02X} every {interval_ms}ms "
               f"({mode}): {names}")
 
     # Track last-send time per group and last-log time per opcode
-    timers = defaultdict(float)
-    log_timers = defaultdict(float)
+    timers = defaultdict(lambda: float('-inf'))
+    log_timers = {}
     LOG_INTERVAL_S = 1.0
     tick = 0.05  # 50ms loop resolution
+    if ready is not None:
+        ready.set()
 
     while g_running:
-        now = time.time()
+        # Elapsed intervals must survive CLOCK_REALTIME steps from PTP synchronization.
+        now = time.monotonic()
 
         # Rebuild active sources (graph may switch per mode)
-        active_sources = STREAM_SOURCES_COMMON + g_graph_sources
+        with g_ring_lock:
+            active_sources = STREAM_SOURCES_COMMON + g_graph_sources
+            generation = g_ring_generation
         groups = defaultdict(list)
         for entry in active_sources:
             name, stype, source, interval_ms, opcode, auto = entry
@@ -720,25 +868,37 @@ def stream_thread_func():
                 payload.extend(struct.pack('>I', val & 0xFFFFFFFF))
                 values.append((name, val, ok))
 
-            # Console output: always for graph, throttled for others
-            should_log = (now - log_timers.get(opcode, 0)) >= LOG_INTERVAL_S
-            if opcode == OP_GRAPH or should_log:
-                log_timers[opcode] = now
-                ts = time.strftime("%H:%M:%S")
-                print(f"\n  [STREAM] {ts}  0x{opcode:02X}  "
-                      f"({len(entries)} sources)")
-                print(f"  {'Name':<16}  {'Hex':>10}  "
-                      f"{'Dec':>12}  {'Status'}")
-                print(f"  {'-'*16}  {'-'*10}  "
-                      f"{'-'*12}  {'-'*6}")
-                for name, val, ok in values:
-                    status = "OK " if ok else "ERR"
-                    print(f"  {name:<16}  "
-                          f"0x{val & 0xFFFFFFFF:08X}  "
-                          f"{val:>12}  {status}")
-                send_frame(opcode, bytes(payload))
-            else:
-                send_frame_quiet(opcode, bytes(payload))
+            with g_ring_lock if opcode == OP_GRAPH else nullcontext():
+                if opcode == OP_GRAPH:
+                    # No stale mode/stop snapshot may be sent after its ACK.
+                    if not g_streaming or generation != g_ring_generation:
+                        continue
+                    fresh = g_bridge_ok and time.monotonic() - g_bridge_sample_time <= BRIDGE_MAX_AGE
+                    pair = g_bridge_values if g_ring_enabled and fresh else (0, 0)
+                    bridge_ok = fresh if g_ring_enabled else True
+                    payload.extend(struct.pack('>II', *pair))
+                    values.extend((name, val, bridge_ok) for name, val in zip(
+                        ('BRIDGE_0x790', 'BRIDGE_0x798'), pair))
+
+                # Console output: always for graph, throttled for others.
+                should_log = (now - log_timers.get(opcode, float('-inf'))) >= LOG_INTERVAL_S
+                if opcode == OP_GRAPH or should_log:
+                    log_timers[opcode] = now
+                    ts = time.strftime("%H:%M:%S")
+                    print(f"\n  [STREAM] {ts}  0x{opcode:02X}  "
+                          f"({len(values)} sources)")
+                    print(f"  {'Name':<16}  {'Hex':>10}  "
+                          f"{'Dec':>12}  {'Status'}")
+                    print(f"  {'-'*16}  {'-'*10}  "
+                          f"{'-'*12}  {'-'*6}")
+                    for name, val, ok in values:
+                        status = "OK " if ok else "ERR"
+                        print(f"  {name:<16}  "
+                              f"0x{val & 0xFFFFFFFF:08X}  "
+                              f"{val:>12}  {status}")
+                    send_frame(opcode, bytes(payload))
+                else:
+                    send_frame_quiet(opcode, bytes(payload))
 
         time.sleep(tick)
 
@@ -746,87 +906,160 @@ def stream_thread_func():
 # Main
 # ============================================================================
 
-def main():
-    global g_uart_fd, g_regs, g_running, g_motor_ip, g_motor_port
+def parse_args(argv=None):
+    def ipv4(value, allow_unspecified=False):
+        try:
+            address = socket.inet_pton(socket.AF_INET, value)
+        except OSError:
+            raise argparse.ArgumentTypeError('expected an IPv4 literal')
+        if 224 <= address[0] <= 239 or address == b'\xff' * 4 or (
+                address == b'\x00' * 4 and not allow_unspecified):
+            raise argparse.ArgumentTypeError('expected a unicast IPv4 address')
+        return socket.inet_ntop(socket.AF_INET, address)
+
+    def port(value):
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError('expected an integer port')
+        if not 1 <= number <= 65535:
+            raise argparse.ArgumentTypeError('port must be in 1..65535')
+        return number
+
+    def positive(value):
+        try:
+            number = float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError('expected a positive finite number')
+        if not 0 < number <= 3600:
+            raise argparse.ArgumentTypeError('expected a finite duration in (0, 3600] seconds')
+        return number
 
     parser = argparse.ArgumentParser(
         description="TSN UART Server",
-        add_help=False
+        epilog='Bridge timeout may exceed the poll interval; polls never overlap.',
+        allow_abbrev=False
     )
-    parser.add_argument('uart_device', nargs='?', default=UART_DEVICE)
-    parser.add_argument('uart_baud', nargs='?', type=int, default=UART_BAUD)
-    parser.add_argument('--motor-ip', default=g_motor_ip)
-    parser.add_argument('--motor-port', type=int, default=g_motor_port)
-    parser.add_argument('-h', '--help', action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('uart_device', nargs='?', default=None)
+    parser.add_argument('uart_baud', nargs='?', type=int, choices=SUPPORTED_BAUD, default=None)
+    parser.add_argument('--uart-device', dest='named_uart_device')
+    parser.add_argument('--uart-baud', dest='named_uart_baud', type=int, choices=SUPPORTED_BAUD)
+    parser.add_argument('--motor-ip', type=ipv4, default='192.168.13.20')
+    parser.add_argument('--motor-port', type=port, default=5000)
+    parser.add_argument('--bridge-ip', type=ipv4, default='192.168.13.30')
+    parser.add_argument('--source-ip', type=lambda value: ipv4(value, True),
+                        default='192.168.13.10',
+                        help='local bridge connection bind address; 0.0.0.0 lets the OS choose')
+    parser.add_argument('--bridge-port', type=port, default=5366)
+    parser.add_argument('--bridge-timeout', type=positive, default=0.5)
+    parser.add_argument('--bridge-poll-interval', type=positive, default=1.0)
+    parser.add_argument('--bridge-max-age', type=positive, default=2.0)
+    parser.add_argument('--ready-file', help='create PID readiness file after initialization')
+    parser.add_argument('--validate-only', action='store_true',
+                        help='validate configuration and exit without touching hardware')
+    args = parser.parse_args(argv)
+    if args.uart_device is not None and args.named_uart_device is not None:
+        parser.error('use either positional uart_device or --uart-device, not both')
+    if args.uart_baud is not None and args.named_uart_baud is not None:
+        parser.error('use either positional uart_baud or --uart-baud, not both')
+    args.uart_device = args.named_uart_device if args.named_uart_device is not None else args.uart_device
+    if args.uart_device is None:
+        args.uart_device = '/dev/ttyS1'
+    if not args.uart_device or '\x00' in args.uart_device:
+        parser.error('UART device must be a nonempty path')
+    args.uart_baud = args.named_uart_baud if args.named_uart_baud is not None else args.uart_baud
+    if args.uart_baud is None:
+        args.uart_baud = 115200
+    if args.bridge_max_age < args.bridge_poll_interval:
+        parser.error('--bridge-max-age must be >= --bridge-poll-interval')
+    return args
 
-    if args.help:
-        print_help()
+
+def main():
+    global g_uart_fd, g_regs, g_running, g_streaming, g_motor_ip, g_motor_port
+    global UART_DEVICE, UART_BAUD, BRIDGE_IP, TALKER_IP, BRIDGE_PORT
+    global BRIDGE_TIMEOUT, BRIDGE_POLL_INTERVAL, BRIDGE_MAX_AGE
+
+    args = parse_args()
+    if args.validate_only:
         return 0
 
     g_motor_ip = args.motor_ip
     g_motor_port = args.motor_port
     uart_dev = args.uart_device
     uart_baud = args.uart_baud
+    UART_DEVICE, UART_BAUD = uart_dev, uart_baud
+    BRIDGE_IP, TALKER_IP, BRIDGE_PORT = args.bridge_ip, args.source_ip, args.bridge_port
+    BRIDGE_TIMEOUT = args.bridge_timeout
+    BRIDGE_POLL_INTERVAL, BRIDGE_MAX_AGE = args.bridge_poll_interval, args.bridge_max_age
+    g_running = True
+    g_streaming = False
+    g_bridge_stop.clear()
+
+    def shutdown(signum, frame):
+        global g_running
+        g_running = False
+
+    previous_signals = {sig: signal.signal(sig, shutdown) for sig in (signal.SIGTERM, signal.SIGINT)}
+    stream_t = bridge_t = None
+    ready_identity = None
 
     # Startup banner
     print_banner()
     print()
 
-    # Hardware init
     try:
+        # Hardware init
         g_regs = Registers()
-    except RuntimeError as e:
-        print(f"\n[FATAL] {e}")
-        return 1
-    print()
+        print()
 
-    # Quick register self-test
-    print("--- Hardware register test ---")
-    reg_entries = [e for e in STREAM_SOURCES if e[1] == 'reg']
-    for entry in reg_entries[:2]:
-        name, stype, offset, interval_ms, opcode, auto = entry
-        ok, val = g_regs.read(offset)
-        status = "OK " if ok else "ERR"
-        print(f"  [{status}] {name:<16}  "
-              f"offset 0x{offset:03X} = 0x{val:08X} ({val})")
-    print()
+        # Quick register self-test
+        print("--- Hardware register test ---")
+        reg_entries = [e for e in STREAM_SOURCES if e[1] == 'reg']
+        for entry in reg_entries[:2]:
+            name, stype, offset, interval_ms, opcode, auto = entry
+            ok, val = g_regs.read(offset)
+            status = "OK " if ok else "ERR"
+            print(f"  [{status}] {name:<16}  "
+                  f"offset 0x{offset:03X} = 0x{val:08X} ({val})")
+        print()
 
-    # Open UART
-    try:
         g_uart_fd = uart_open(uart_dev, uart_baud)
         print(f"[UART] Opened: {uart_dev} @ {uart_baud}")
-    except Exception as e:
-        print(f"[ERROR] UART open failed: {e}")
-        g_regs.close()
-        return 1
 
-    # Send banner over UART
+        banner = b"\r\n[TSN UART Server Ready]\r\n"
+        os.write(g_uart_fd, banner)
+        termios.tcdrain(g_uart_fd)
+        print(f"[UART] Banner sent to remote side")
 
-    banner = b"\r\n[TSN UART Server Ready]\r\n"
-    os.write(g_uart_fd, banner)
-    termios.tcdrain(g_uart_fd)
-    print(f"[UART] Banner sent to remote side")
+        stream_ready, bridge_ready = threading.Event(), threading.Event()
+        stream_t = threading.Thread(target=stream_thread_func, args=(stream_ready,), daemon=True)
+        stream_t.start()
+        bridge_t = threading.Thread(target=bridge_thread_func, args=(bridge_ready,), daemon=True)
+        bridge_t.start()
+        if not (stream_ready.wait(2) and bridge_ready.wait(2) and
+                stream_t.is_alive() and bridge_t.is_alive() and g_running):
+            raise RuntimeError('Startup interrupted or worker failed to initialize')
+        if args.ready_file:
+            # Exclusive creation and inode checking avoid overwriting/removing another owner's file.
+            with open(args.ready_file, 'x') as ready:
+                stat = os.fstat(ready.fileno())
+                ready_identity = (stat.st_dev, stat.st_ino)
+                ready.write(f'{os.getpid()}\n')
+        print()
+        print("=" * 62)
+        print("  READY - Waiting for commands")
+        print("  Send A5 5A 02 36 01 to apply ring TSN/FRER mode")
+        print("  Send A5 5A 02 60 01 to start graph streaming")
+        print("  Send A5 5A 02 60 00 to stop  graph streaming")
+        print("  Graph  (0x60): 8 counters every 1000ms when enabled")
+        print("  Time/PTP (0x61) auto-streaming every 1000ms")
+        print("  Motor    (0x62) auto-streaming every 200ms")
+        print("  Ctrl+C to exit")
+        print("=" * 62)
+        print(flush=True)
 
-    # Start unified streaming thread
-    stream_t = threading.Thread(target=stream_thread_func, daemon=True)
-    stream_t.start()
-
-    # Ready
-    print()
-    print("=" * 62)
-    print("  READY - Waiting for commands")
-    print("  Send A5 5A 02 60 01 to start graph streaming")
-    print("  Send A5 5A 02 60 00 to stop  graph streaming")
-    print("  Status (0x61) auto-streaming every 200ms")
-    print("  PTP    (0x62) auto-streaming every 1000ms")
-    print("  Ctrl+C to exit")
-    print("=" * 62)
-    print()
-
-    # Main receive loop
-    parser = FrameParser()
-    try:
+        parser = FrameParser()
         while g_running:
             try:
                 readable, _, _ = select.select(
@@ -841,18 +1074,38 @@ def main():
             except OSError:
                 continue
             for b in data:
+                if not g_running:
+                    break
                 result = parser.feed(b)
-                if result:
+                if result and g_running:
                     handle_command(*result)
-    except KeyboardInterrupt:
-        print("\n\n[EXIT] Ctrl+C received")
-
-    # Cleanup
-    g_running = False
-    g_streaming = False
-    stream_t.join(timeout=2)
-    os.close(g_uart_fd)
-    g_regs.close()
+    except Exception as e:
+        print(f"[FATAL] {e}")
+        return 1
+    finally:
+        g_running = False
+        g_streaming = False
+        g_bridge_stop.set()
+        if ready_identity is not None:
+            try:
+                stat = os.lstat(args.ready_file)
+                if (stat.st_dev, stat.st_ino) == ready_identity:
+                    os.unlink(args.ready_file)
+            except FileNotFoundError:
+                pass
+        if bridge_t is not None and bridge_t.is_alive():
+            # The daemon only touches its cache; a long network deadline must not delay exit.
+            bridge_t.join(timeout=min(BRIDGE_TIMEOUT + 1, 1.0))
+        if stream_t is not None and stream_t.is_alive():
+            stream_t.join(timeout=2)
+        if g_uart_fd >= 0:
+            os.close(g_uart_fd)
+            g_uart_fd = -1
+        if g_regs is not None:
+            g_regs.close()
+            g_regs = None
+        for sig, handler in previous_signals.items():
+            signal.signal(sig, handler)
     print("[OK] Done.")
     return 0
 

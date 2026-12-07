@@ -2,9 +2,8 @@ DESCRIPTION = "Web server application showcasing video streaming over Ethernet \
 using the Polarfire SoC Video kit's Video4Linux pipeline"
 
 SECTION = "examples"
-LICENSE = "MIT & GPL-2.0-only"
-LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302 \
-                    file://${WORKDIR}/tsn/uart/regaccess_tsn.c;beginline=1;endline=1;md5=fcab174c20ea2e2bc0be64b493708266"
+LICENSE = "GPL-2.0-only"
+LIC_FILES_CHKSUM = "file://${WORKDIR}/tsn/uart/regaccess_tsn.c;beginline=1;endline=1;md5=fcab174c20ea2e2bc0be64b493708266"
 PR = "r0"
 
 RDEPENDS:${PN} += "bash python3-core python3-ctypes"

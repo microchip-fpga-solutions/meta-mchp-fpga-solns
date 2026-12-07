@@ -7,6 +7,7 @@
 #   ./update_basetime.sh frer      (updates enable_frer.cfg)
 #   ./update_basetime.sh mode4     (updates mode4.cfg)
 #   ./update_basetime.sh mode5     (updates mode5.cfg)
+#   ./update_basetime.sh mode6     (updates mode6.cfg)
 
 if [ -z "$1" ]; then
     echo "Usage: $0 <name>"
@@ -14,6 +15,7 @@ if [ -z "$1" ]; then
     echo "  e.g.: $0 frer   -> updates enable_frer.cfg"
     echo "  e.g.: $0 mode4  -> updates mode4.cfg"
     echo "  e.g.: $0 mode5  -> updates mode5.cfg"
+    echo "  e.g.: $0 mode6  -> updates mode6.cfg"
     exit 1
 fi
 
