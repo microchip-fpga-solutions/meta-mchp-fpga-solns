@@ -1,6 +1,6 @@
 SUMMARY = "Polarfire SoC Solutions Linux example applications"
 DESCRIPTION = "Linux Example applications, includes the following: \
-    - multimedia tsn japll-pi-controller opcua."
+    - multimedia tsn ptp-pi-controller opcua."
 
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${WORKDIR}/git/LICENSE;md5=06ec214e9fafe6d4515883d77674a453"
@@ -51,7 +51,7 @@ PACKAGES = " \
     ${PN}-tsn \
     ${PN}-raw-bayer-capture \
     ${PN}-auto-gain-osd-h264 \
-    ${PN}-japll-pi-controller \
+    ${PN}-ptp-pi-controller \
     ${PN}-opcua \
     ${PN}-gst-cam-display \
     ${PN}-cam2display-zerocopy \
@@ -67,7 +67,7 @@ SECURITY_CFLAGS = ""
 INSANE_SKIP:${PN}-tsn += "file-rdeps ldflags debug-files"
 INSANE_SKIP:${PN}-raw-bayer-capture += "file-rdeps ldflags debug-files"
 INSANE_SKIP:${PN}-auto-gain-osd-h264 += "file-rdeps ldflags debug-files"
-INSANE_SKIP:${PN}-japll-pi-controller += "file-rdeps ldflags debug-files"
+INSANE_SKIP:${PN}-ptp-pi-controller += "file-rdeps ldflags debug-files"
 INSANE_SKIP:${PN}-opcua  += "file-rdeps ldflags debug-files"
 INSANE_SKIP:${PN}-gst-cam-display += "file-rdeps ldflags debug-files"
 INSANE_SKIP:${PN}-cam2display-zerocopy += "file-rdeps ldflags debug-files"
@@ -94,7 +94,7 @@ EXAMPLE_FILES:append:mpfs-video-kit-drm = "\
 
 EXAMPLE_FILES:append:mpfs-video-kit-tsn = "\
     tsn \
-    japll-pi-controller \
+    ptp-pi-controller \
     opcua \
     "
 
@@ -103,9 +103,9 @@ EXAMPLE_FILES:append:mpfs-motor-control-kit-bldc = "\
     motor-control-bldc \
     "
 
-# Motor control TSN - includes japll-pi-controller, tsn, and motor-control-bldc (no multimedia)
+# Motor control TSN - includes ptp-pi-controller, tsn, and motor-control-bldc (no multimedia)
 EXAMPLE_FILES:append:mpfs-motor-control-kit-tsn = "\
-    japll-pi-controller \
+    ptp-pi-controller \
     tsn \
     motor-control-bldc \
     "
@@ -264,7 +264,7 @@ FILES:${PN}-rgb-jpeg-capture = "/opt/microchip/multimedia/rgb-jpeg-capture"
 FILES:${PN}-drm-display-tests = "/opt/microchip/multimedia/drm-display-tests"
 FILES:${PN}-drm-games = "/opt/microchip/multimedia/drm-games"
 FILES:${PN}-tsn = "/opt/microchip/tsn"
-FILES:${PN}-japll-pi-controller = "/opt/microchip/japll-pi-controller"
+FILES:${PN}-ptp-pi-controller = "/opt/microchip/ptp-pi-controller"
 FILES:${PN}-opcua = "/opt/microchip/opcua"
 FILES:${PN}-motor-control-bldc = "\
     /opt/microchip/motor-control-bldc \

@@ -1,5 +1,5 @@
 SUMMARY = "Package group for Motor Control Kit with TSN."
-DESCRIPTION = "Combines motor control BLDC, TSN networking, and JAPLL PI controller applications."
+DESCRIPTION = "Combines motor control BLDC, TSN networking, and PTP PI controller applications."
 
 PACKAGE_ARCH = "${MACHINE_ARCH}"
 
@@ -13,7 +13,7 @@ PACKAGES = " \
 RDEPENDS:packagegroup-mchp-motor-control-tsn = "\
     mchp-fpga-solns-linux-apps-motor-control-bldc \
     mchp-fpga-solns-linux-apps-tsn \
-    mchp-fpga-solns-linux-apps-japll-pi-controller \
+    mchp-fpga-solns-linux-apps-ptp-pi-controller \
     mpfs-mc-iio-drivers \
     polarfire-soc-linux-examples-dt-overlays \
     libiio \
