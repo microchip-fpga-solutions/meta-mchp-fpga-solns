@@ -42,7 +42,7 @@ SYSTEMD_AUTO_ENABLE:${PN}-motor-control-bldc:mpfs-motor-control-kit-tsn = "enabl
 
 PV = "1.0+git${SRCPV}"
 
-SRCREV = "d78ff56e77a4d6f6afcf0e5e096094c4fec896b8"
+SRCREV = "bdbd2fb015cf63d7d95784591f78b3af71584e38"
 SRC_URI = "git://github.com/microchip-fpga-solutions/mchp-fpga-solns-linux-apps.git;protocol=https;nobranch=1"
 
 S = "${WORKDIR}/git"
