@@ -11,7 +11,7 @@ DT_FILES_PATH:mpfs-motor-control-kit-bldc = "${WORKDIR}/git/mpfs_motor_control"
 DT_FILES_PATH:mpfs-motor-control-kit-tsn = "${WORKDIR}/git/mpfs_motor_control"
 
 DTPOLARFIRE_SRC_URI = " git://github.com/microchip-fpga-solutions/dt-overlay4polarfire.git;protocol=https;branch=linux4microchip-2026.04+fpga;destsuffix=git-dtpolarfire;name=dtpolarfire"
-DTPOLARFIRE_SRCREV = "6d8c8bac7464ed28898e8218e2cd42aa2d43e8ad"
+DTPOLARFIRE_SRCREV = "5f2ae300935a0c8b70c841c14252302f1d5b532d"
 
 SRCREV_FORMAT = "dtpolarfire"
 SRCREV_dtpolarfire:mpfs-motor-control-kit  = "${DTPOLARFIRE_SRCREV}"
